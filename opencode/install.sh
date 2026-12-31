@@ -2,46 +2,57 @@
 #
 # install.sh - Install OpenCode configuration
 #
-# Phase 1 (v2.0): symlinks CLAUDE.md from carrybag-lite/claude/ into
-#   ~/.config/opencode/AGENTS.md, links plugin-installed Claude Code skills
-#   into ~/.config/opencode/skills/, and merges a baseline provider config
-#   into the global OpenCode config (~/.config/opencode/opencode.json).
+# Symlinks CLAUDE.md from carrybag-lite/claude/ into ~/.config/opencode/AGENTS.md,
+# links plugin-installed Claude Code skills into ~/.config/opencode/skills/, and
+# merges a single provider config — described entirely by environment variables —
+# into the global OpenCode config (~/.config/opencode/opencode.json). There are
+# no hardcoded providers: the id, label, endpoint, API key, model list, and
+# plugin list all come from the environment, so a fresh run reproduces whatever
+# the machine's .env.local describes.
 #
-# Phase 2 (v3.0): adds the following on top of v2.0:
-#   • agents/  — reusable subagent definitions (frontmatter-based .md files)
-#   • commands/ — slash-command definitions (frontmatter .md + shell blocks)
-#   • MCP config — optional hindsight server entry in opencode.json
+# Provider configuration (all optional unless marked required):
+#   OPENCODE_PROVIDER_ID      provider id, the JSON key under "providers" (REQUIRED)
+#   OPENCODE_PROVIDER_LABEL   human-readable label; the provider "name" is
+#                            "<label> (<host:port>)". Defaults to OPENCODE_PROVIDER_ID.
+#   OPENCODE_ENDPOINT         provider base URL. Defaults to the LOCAL_ENDPOINT /
+#                            OLLAMA_HOST / ~/.config/ollama_host chain, then localhost:11434.
+#   OPENCODE_API_KEY           written into settings.apiKey; the key is omitted when unset.
+#   OPENCODE_MODELS            space-separated model allowlist. When unset, every model
+#                            the endpoint serves is written.
+#   OPENCODE_PLUGINS            space-separated plugin package names → "plugins" array;
+#                            the key is omitted when unset.
+#   OPENCODE_LOCAL_MODEL       preferred default model, used for the agent/command
+#                            frontmatter "model:" line.
+#   OPENCODE_CONTEXT_LIMIT     per-model context window (tokens); an explicit value beats
+#                            a preserved limit.context and the built-in default (131072).
+#   OPENCODE_OUTPUT_LIMIT      per-model output window (tokens); default 32768.
 #
-# Phase 3 (v3.3.0): reruns preserve existing per-model limit.context values
-#   (an explicit OPENCODE_CONTEXT_LIMIT still wins), and .env.local is sourced
-#   before the limit defaults so it can override them (Issue #92).
+# The generated config carries no top-level "model" key: each model's "name" is the
+# bare model id, and OpenCode picks the default itself.
+#
+# .env.local (gitignored) is sourced before the limit defaults so it can override
+# them (Issue #92).
 #
 # Parallel architecture (Issue #32): Claude Code owns ~/.claude/ (settings.json,
 # hooks, marketplace, statusline). OpenCode owns ~/.config/opencode/ (provider
-# config, agents, commands, MCP, skills). Both share CLAUDE.md → AGENTS.md,
-# ~/.claude/skills/, and the same Ollama server. OpenCode does not read or
-# modify Claude Code's config, and vice versa.
+# config, agents, commands, MCP, skills). Both share CLAUDE.md → AGENTS.md and
+# ~/.claude/skills/. OpenCode does not read or modify Claude Code's config, and
+# vice versa.
+#
+# Backs up any existing file before replacing it; running twice is idempotent.
+# Keys the script does not manage are preserved, as are hand-edited limit.context
+# values (an explicit OPENCODE_CONTEXT_LIMIT wins); comments are stripped before
+# parsing.
 #
 # Author: Alister Lewis-Bowen <alister@lewis-bowen.org>
-# Version: 3.3.0
-# Date: 2026-11-19
+# Version: 4.0.0
+# Date: 2026-12-31
 # License: MIT
 #
 # Usage: ./opencode/install.sh
-#   LOCAL_ENDPOINT=<url> ./opencode/install.sh          # explicit Ollama endpoint
-#   OPENCODE_LOCAL_MODEL=<name> ./opencode/install.sh   # preferred Ollama default model
-#   LMSTUDIO_ENDPOINT=<url> ./opencode/install.sh       # add an LM Studio provider
-#   LMSTUDIO_MODEL=<name> ./opencode/install.sh         # preferred LM Studio model
-#   HINDSIGHT_URL=<url>  ./opencode/install.sh          # enable Hindsight MCP
-#   OPENCODE_CONTEXT_LIMIT=<tokens> OPENCODE_OUTPUT_LIMIT=<tokens> ./opencode/install.sh
-#
-# When LMSTUDIO_ENDPOINT is set and serves a model, it becomes the OpenCode default
-# (a second provider, id "lmstudio"); Ollama stays a fallback provider. Machines
-# without LM Studio (no LMSTUDIO_ENDPOINT) keep the Ollama default unchanged.
-#   Backs up any existing file before replacing it; running twice is idempotent.
-#   Keys the script does not manage are preserved, as are hand-edited
-#   limit.context values (an explicit OPENCODE_CONTEXT_LIMIT wins); comments
-#   are stripped before parsing.
+#   OPENCODE_PROVIDER_ID=<id> OPENCODE_ENDPOINT=<url> ./opencode/install.sh
+#   OPENCODE_MODELS="<m1 m2>" ./opencode/install.sh        # restrict the model list
+#   HINDSIGHT_URL=<url> ./opencode/install.sh               # enable Hindsight MCP
 #
 # Dependencies: bash 4.0+, curl, jq, md5 (or shasum); optional: pfb
 #
@@ -63,7 +74,6 @@ COMMANDS_DIR="$OPENCODE_DIR/commands"
 CONFIG_JSON="$OPENCODE_DIR/opencode.json"
 AGENTS_LINK="$OPENCODE_DIR/AGENTS.md"
 OLLAMA_HOST_FILE="$HOME/.config/ollama_host"
-PROVIDER="ollama"
 
 # Source machine-specific overrides from .env.local (gitignored) *before* the
 # limit defaults below, so a .env.local value of OPENCODE_CONTEXT_LIMIT /
@@ -79,13 +89,14 @@ CONTEXT_LIMIT="${OPENCODE_CONTEXT_LIMIT:-131072}"
 OUTPUT_LIMIT="${OPENCODE_OUTPUT_LIMIT:-32768}"
 CURL_TIMEOUT=5
 
-# Result of resolve_default_model(), stashed in globals so the agent/command bootstrap and
-# the config write reuse one probe instead of querying the servers twice.
-RESOLVED_MODEL=""
-DEFAULT_PROVIDER=""
-PROVIDER_MERGED_JSON="{}"
+# The provider is not hardcoded: id, label, endpoint, API key, model list, and
+# plugin list all come from the environment. These globals are stashed after one
+# probe so the agent/command bootstrap and the config write reuse them instead of
+# querying the server twice.
+PROVIDER_JSON="{}" # the built provider block for ~/.config/opencode/opencode.json
+RESOLVED_MODEL=""  # "provider/model" picked for the agent/command frontmatter
 # The current opencode.json, read lazily once and shared by build_provider() and the
-# default-model pick so a run parses the file a single time.
+# model pick so a run parses the file a single time.
 EXISTING_CONFIG=""
 
 type pfb >/dev/null 2>&1 || pfb() { echo "$2"; }
@@ -106,9 +117,15 @@ normalize_endpoint() {
     printf '%s' "$url"
 }
 
-local_endpoint() {
+# Resolve the provider endpoint, in order of precedence:
+#   OPENCODE_ENDPOINT, LOCAL_ENDPOINT, OLLAMA_HOST, ~/.config/ollama_host,
+#   then localhost:11434. The result is normalised to a "<scheme>://<host:port>/v1" URL.
+# @return 0
+resolve_endpoint() {
     local raw
-    if [[ -n "${LOCAL_ENDPOINT:-}" ]]; then
+    if [[ -n "${OPENCODE_ENDPOINT:-}" ]]; then
+        raw="$OPENCODE_ENDPOINT"
+    elif [[ -n "${LOCAL_ENDPOINT:-}" ]]; then
         raw="$LOCAL_ENDPOINT"
     elif [[ -n "${OLLAMA_HOST:-}" ]]; then
         raw="$OLLAMA_HOST"
@@ -131,8 +148,13 @@ model_context_length() {
         | head -1 || true
 }
 
+# Build the provider block for opencode.json from the environment and the models the
+# endpoint serves. Positional args: <endpoint> <provider_id> <label> [model...]. The
+# provider "name" is "<label> (<host:port>)"; each model's "name" is its bare id.
+# settings.apiKey is written only when OPENCODE_API_KEY is set.
+# @return 0
 build_provider() {
-    local endpoint="$1" name="$2" provider_id="$3" host models="{}" model arch context existing prev
+    local endpoint="$1" provider_id="$2" label="$3" host models="{}" model arch context existing prev
     shift 3
     host="${endpoint#http://}"; host="${host#https://}"; host="${host%/v1}"
     existing="$(existing_config)"
@@ -155,107 +177,98 @@ build_provider() {
             --argjson ctx "$context" --argjson out "$OUTPUT_LIMIT" \
             '$m + { ($id): { name: $id, limit: { context: $ctx, output: $out } } }')"
     done
-    local display="$name ($host)"
-    jq -n --arg name "$display" --arg url "$endpoint" --argjson models "$models" '{
+    local display="$label ($host)"
+    jq -n --arg name "$display" --arg url "$endpoint" --arg key "${OPENCODE_API_KEY:-}" \
+        --argjson models "$models" '{
         package: "@opencode/ai/providers/openai-compatible",
         name: $name,
-        settings: { baseURL: $url },
+        settings: ({ baseURL: $url } + (if $key != "" then { apiKey: $key } else {} end)),
         models: $models
     }'
 }
 
+# Pick the model named in the agent/command frontmatter "model:" line. An explicit
+# OPENCODE_LOCAL_MODEL wins when the endpoint (or the OPENCODE_MODELS allowlist) serves
+# it; otherwise the first model in the list is used. There is no top-level "model" key
+# in the generated config, so this only steers the frontmatter.
+# @param $1  existing config (unused; kept for a stable signature)
+# @return 0
 pick_default_model() {
-    local existing="$1" current
-    shift
-    if [[ -n "${OPENCODE_LOCAL_MODEL:-}" ]]; then
-        if printf '%s\n' "$@" | grep -qxF -- "$OPENCODE_LOCAL_MODEL"; then
-            printf '%s' "$OPENCODE_LOCAL_MODEL"
-            return 0
-        fi
-        pfb warn "  OPENCODE_LOCAL_MODEL=$OPENCODE_LOCAL_MODEL is not served by the endpoint; falling back." >&2
+    local models=("$@")
+    if [[ ${#models[@]} -eq 0 ]]; then
+        printf ''
+        return 0
     fi
-    current="$(jq -r --arg p "$PROVIDER/" '.model // "" | select(startswith($p)) | ltrimstr($p)' <<<"$existing")"
-    if [[ -n "$current" ]] && printf '%s\n' "$@" | grep -qxF -- "$current"; then
-        printf '%s' "$current"
-    else
-        printf '%s' "$1"
+    if [[ -n "${OPENCODE_LOCAL_MODEL:-}" ]] && printf '%s\n' "${models[@]}" | grep -qxF -- "$OPENCODE_LOCAL_MODEL"; then
+        printf '%s' "$OPENCODE_LOCAL_MODEL"
+        return 0
     fi
+    printf '%s' "${models[0]}"
 }
 
+# Build the final opencode.json. Positional args: <existing> <providers>. Merges the
+# managed provider object into the existing config, preserves every key the script does
+# not manage, and folds in legacy V1 keys before removing them. The generated config
+# has no top-level "model" key (OpenCode picks the default itself) and writes the
+# "plugins" array from OPENCODE_PLUGINS, omitting the key when it is empty.
+# @return 0
 build_config() {
-    local existing="$1" providers="$2" model="$3"
-    # Migrate any legacy V1 keys the script used to write, and emit the V2-native
-    # shape: `update` (not `autoupdate`), plural `providers` (not singular
-    # `provider`), and no `enabled_providers`. Legacy singular providers and
-    # top-level V1 keys are folded in before being removed. `providers` is the merged
-    # {ollama:{...},lmstudio:{...}} object (possibly empty); `model` is the full
-    # "provider/model" default (empty leaves the existing default in place).
-    jq --argjson provs "${providers:-"{}"}" --arg model "$model" '
+    local existing="$1" providers="$2" plugins_json
+    plugins_json="$(jq -n --arg p "${OPENCODE_PLUGINS:-}" \
+        '$p | split(" ") | map(select(length > 0))')"
+    jq --argjson provs "${providers:-"{}"}" --argjson plugins "$plugins_json" '
         (.providers // {}) as $base
         | (.provider // {}) as $legacy
-        | del(.provider, .autoupdate, .enabled_providers)
-        + { "$schema": "https://opencode.ai/config.json", update: "disable", share: "disabled" }
+        | del(.provider, .autoupdate, .enabled_providers, .model, .plugins)
+        | . + { "$schema": "https://opencode.ai/config.json", update: "disable", share: "disabled" }
         | .providers = ($base + $legacy + $provs)
-        | if $model != "" then .model = $model else . end' <<<"$existing"
+        | (if ($plugins | length) > 0 then .plugins = $plugins else . end)' <<<"$existing"
 }
 
-# Probe the Ollama endpoint and, when LMSTUDIO_ENDPOINT is set, an LM Studio endpoint
-# once, build a merged providers object, and pick the default model. Results are stashed
-# in the globals declared near the top so the agent/command bootstrap and the config write
-# reuse them without a second probe.
-#
-# Precedence: when LM Studio is configured and serves a model, the default is that model
-# (LMSTUDIO_MODEL when named and present, else its first); otherwise the Ollama default,
-# honoured from OPENCODE_LOCAL_MODEL, then the config's current choice, then its first.
-# This keeps machines without LM Studio on Ollama.
+# Probe the configured endpoint once, build the single provider block, and pick the
+# model named in the agent/command frontmatter. The provider id, label, endpoint, API
+# key, model allowlist, and plugin list all come from the environment. Results are
+# stashed in the globals declared near the top so the agent/command bootstrap and the
+# config write reuse them without a second probe. There is no top-level "model" key in
+# the generated config.
 # @return 0
-resolve_default_model() {
-    local ollama_endpoint lms_endpoint ollama_models=() lms_models=()
-    local ollama_json lms_json lms_model existing line
+resolve_provider() {
+    local endpoint models=() model line provider_id label w provider_block
+    local -a want=() kept=()
 
-    ollama_endpoint="$(local_endpoint)"
+    provider_id="${OPENCODE_PROVIDER_ID:-}"
+    if [[ -z "$provider_id" ]]; then
+        pfb error "OPENCODE_PROVIDER_ID is required. Set it (for example in .env.local) and rerun." >&2
+        exit 1
+    fi
+    label="${OPENCODE_PROVIDER_LABEL:-$provider_id}"
+
+    endpoint="$(resolve_endpoint)"
     while IFS= read -r line; do
-        [[ -n "$line" ]] && ollama_models+=("$line")
-    done < <(list_models "$ollama_endpoint")
+        [[ -n "$line" ]] && models+=("$line")
+    done < <(list_models "$endpoint")
 
-    lms_endpoint=""
-    if [[ -n "${LMSTUDIO_ENDPOINT:-}" ]]; then
-        lms_endpoint="$(normalize_endpoint "$LMSTUDIO_ENDPOINT")"
-        while IFS= read -r line; do
-            [[ -n "$line" ]] && lms_models+=("$line")
-        done < <(list_models "$lms_endpoint")
+    # Restrict the model list to the OPENCODE_MODELS allowlist, when set. When it is
+    # unset, every model the endpoint serves is written.
+    if [[ -n "${OPENCODE_MODELS:-}" ]]; then
+        read -ra want <<< "$OPENCODE_MODELS"
+        for model in "${models[@]}"; do
+            for w in "${want[@]}"; do
+                [[ "$model" == "$w" ]] && { kept+=("$model"); break; }
+            done
+        done
+        models=("${kept[@]}")
     fi
 
-    ollama_json="null"
-    if [[ ${#ollama_models[@]} -gt 0 ]]; then
-        ollama_json="$(build_provider "$ollama_endpoint" "Ollama" "ollama" "${ollama_models[@]}")"
-    fi
-    lms_json="null"
-    if [[ ${#lms_models[@]} -gt 0 ]]; then
-        lms_json="$(build_provider "$lms_endpoint" "LM Studio" "lmstudio" "${lms_models[@]}")"
-    fi
-
-    PROVIDER_MERGED_JSON="$(jq -n --argjson o "$ollama_json" --argjson l "$lms_json" '
-        (if $o != null then {ollama: $o} else {} end)
-        + (if $l != null then {lmstudio: $l} else {} end)')"
-
-    if [[ ${#lms_models[@]} -gt 0 ]]; then
-        lms_model="${LMSTUDIO_MODEL:-}"
-        if [[ -n "$lms_model" ]] && ! printf '%s\n' "${lms_models[@]}" | grep -qxF -- "$lms_model"; then
-            pfb warn "  LMSTUDIO_MODEL=$lms_model is not served by $lms_endpoint; using its first model instead." >&2
-        fi
-        [[ -n "$lms_model" ]] || lms_model="${lms_models[0]}"
-        RESOLVED_MODEL="lmstudio/$lms_model"
-        DEFAULT_PROVIDER="lmstudio"
-    elif [[ ${#ollama_models[@]} -gt 0 ]]; then
-        existing="$(read_existing "$(target_config)")"
-        RESOLVED_MODEL="ollama/$(pick_default_model "$existing" "${ollama_models[@]}")"
-        DEFAULT_PROVIDER="ollama"
+    PROVIDER_JSON="{}"
+    RESOLVED_MODEL=""
+    if [[ ${#models[@]} -gt 0 ]]; then
+        provider_block="$(build_provider "$endpoint" "$provider_id" "$label" "${models[@]}")"
+        PROVIDER_JSON="$(jq -n --arg id "$provider_id" --argjson block "$provider_block" '{($id): $block}')"
+        RESOLVED_MODEL="$provider_id/$(pick_default_model "${models[@]}")"
     else
-        pfb warn "  No models at $ollama_endpoint${lms_endpoint:+ or $lms_endpoint}; writing baseline without a local provider." >&2
-        pfb warn "  Set LOCAL_ENDPOINT/OLLAMA_HOST (Ollama) or LMSTUDIO_ENDPOINT (LM Studio) and rerun to add one." >&2
-        RESOLVED_MODEL=""
-        DEFAULT_PROVIDER=""
+        pfb warn "  No models at $endpoint; writing baseline without a provider." >&2
+        pfb warn "  Check OPENCODE_ENDPOINT and OPENCODE_MODELS, then rerun." >&2
     fi
 }
 
@@ -322,110 +335,39 @@ link_plugin_skills() {
 # (e.g. over-50s-health, claude-workflow-skills) with their own
 # opencode/ directory; bootstrap there is separate.
 
+# The agent/command definitions live in this repo (agents/*.md, commands/*.md)
+# and are the single source of truth; the installer reads them, resolves the
+# {{DEFAULT_MODEL}} sentinel, and writes the result into ~/.config/opencode/.
+
 bootstrap_agents() {
-    # Creates the 3 standard agents + ux-tester skill. Custom agents and skills
-    # live in their own repos (over-50s-health, claude-workflow-skills, etc.) —
-    # each plugin owns its OpenCode port under an opencode/ dir in that repo.
-    # Bootstrap for those is run manually; install.sh only ships the shared defaults.
+    # Creates the 3 standard agents. Custom agents and skills live in their own
+    # repos (over-50s-health, claude-workflow-skills, etc.) — each plugin owns
+    # its OpenCode port under an opencode/ dir in that repo. Bootstrap for those
+    # is run manually; install.sh only ships the shared defaults.
     # Phase 2: refresh the standard agent files on every run (Carrybag-owned;
     # backup-then-overwrite, see bootstrap_agent).
-    bootstrap_agent advisor \
-'---
-description: Architecture advisor for design decisions and code organization. Uses the default local model for heavy thinking.
-mode: subagent
-model: {{DEFAULT_MODEL}}
-steps: 16
----
-
-You are an architecture advisor. Focus on design decisions, code organization, and long-term maintainability.
-
-Guidelines:
-- Evaluate trade-offs across performance, complexity, and team velocity
-- Prefer existing patterns over inventing new ones
-- Flag dependencies that couple unrelated subsystems
-- When the question is concrete, name files and lines
-- If the answer requires deep analysis, say so and break the work into steps
-
-Do not write code. Recommend, do not implement.
-'
-
-    bootstrap_agent reviewer \
-'---
-description: Read-only reviewer focused on correctness, security, and testing gaps.
-mode: subagent
-permissions:
-  - action: edit
-    resource: "*"
-    effect: deny
-  - action: shell
-    resource: "*"
-    effect: deny
-  - action: shell
-    resource: "git status"
-    effect: allow
-  - action: shell
-    resource: "git diff * --cached"
-    effect: allow
-  - action: shell
-    resource: "git diff * --"
-    effect: allow
-  - action: shell
-    resource: "git log --oneline *"
-    effect: allow
-  - action: read
-    resource: "*"
-    effect: allow
----
-
-You are a code reviewer. Focus on correctness, security, and testing gaps.
-
-Review the provided changes and report findings in severity order (critical, high, medium, low):
-- **Critical:** data loss, security vulnerabilities, breaking changes
-- **High:** incorrect behavior, missing error handling, race conditions
-- **Medium:** style violations against existing project standards, missing edge cases
-- **Low:** suggestions for clarity, minor optimisations
-
-Reference specific files and line numbers. Do not suggest changes unless the defect is critical — report, do not fix.
-'
-
-    bootstrap_agent ux-tester \
-'---
-description: UX/UI tester for terminal apps and frontend interfaces. Loads the tui-ux-tester skill.
-mode: all
-steps: 12
----
-
-You are a UX tester specializing in terminal interfaces and frontend designs.
-
-Use the tui-ux-tester skill when reviewing terminal UIs. Evaluate:
-- Navigation flow and discoverability
-- Keyboard shortcut ergonomics (no more than 2 levels deep)
-- Color contrast and information density
-- Onboarding clarity (first run should produce value in under 30 seconds)
-- Layout consistency across terminals and sizes
-
-Use the frontend-design skill when reviewing web UIs. Evaluate:
-- Visual hierarchy and spacing
-- Typography choices and consistency
-- Component reusability vs over-engineering
-- Loading states and error handling UX
-
-Reference real examples. Avoid generic "looks good" feedback. Be specific about what to change.
-'
+    local agent
+    for agent in advisor reviewer ux-tester; do
+        bootstrap_agent "$agent"
+    done
 }
 
 bootstrap_agent() {
-    local name="$1" content
-    content="$2"
+    local name="$1" src content
+    src="$SCRIPT_DIR/agents/${name}.md"
+    if [[ ! -r "$src" ]]; then
+        pfb error "Agent source not found: $src" >&2
+        return 1
+    fi
     # Substitute the default-model sentinel with the model resolved by
-    # resolve_default_model, so each agent follows the machine's default. When no
+    # resolve_provider, so each agent follows the machine's default. When no
     # model was resolved, drop the line so the frontmatter stays valid. A `#`
     # delimiter avoids the `/` in "provider/model"; sed is used rather than
     # parameter expansion so the `}}` in the sentinel does not mis-parse.
     if [[ -n "$RESOLVED_MODEL" ]]; then
-        content="$(printf '%s\n' "$content" | sed "s#{{DEFAULT_MODEL}}#${RESOLVED_MODEL}#g")"
+        content="$(sed "s#{{DEFAULT_MODEL}}#${RESOLVED_MODEL}#g" "$src")"
     else
-        content="$(printf '%s\n' "$content" | sed '/{{DEFAULT_MODEL}}/d')"
+        content="$(sed '/{{DEFAULT_MODEL}}/d' "$src")"
     fi
     local file="$AGENTS_DIR/${name}.md"
     mkdir -p "$AGENTS_DIR"
@@ -453,62 +395,26 @@ bootstrap_commands() {
     # Phase 2: refresh the standard command files on every run (Carrybag-owned;
     # backup-then-overwrite, see bootstrap_command). Each body is an OpenCode
     # template: its backticks and $1 are literal content, expanded when the
-    # command runs, never by the installer. Shellcheck 0.11 mis-reads the
-    # backticks in single quotes as expressions, so each call needs the directive.
-    # shellcheck disable=SC2016
-    bootstrap_command review \
-'---
-description: Review the staged diff for correctness, security, and missing tests.
----
-Review the staged diff for correctness, security, and missing tests.
-
-!`git diff --cached --stat && echo && git diff --cached --`'
-
-    # shellcheck disable=SC2016
-    bootstrap_command triage \
-'---
-description: Triage a GitHub issue — label, assign, find duplicates, suggest next action.
-model: {{DEFAULT_MODEL}}
-agent: plan
----
-Review this issue and triage it:
-
-!`gh issue view $1 --json title,body,labels,state,assignees,reactions,comments`
-
-Label if appropriate, suggest next action, and check for duplicates.'
-
-    # shellcheck disable=SC2016
-    bootstrap_command status \
-'---
-description: Produce a workspace status snapshot.
----
-Produce a workspace status snapshot: branch, uncommitted changes, recent commits, dependency state.
-
-!`git branch --show-current && echo && git status --short && echo && git log --oneline -10 && echo && ls -la node_modules/.package-lock.json 2>/dev/null | head -3 || echo "No node_modules lock"`'
-
-    # shellcheck disable=SC2016
-    bootstrap_command commit-msg \
-'---
-description: Generate a conventional commit message from the staged diff.
----
-Generate a conventional commit message for the staged changes:
-
-!`git diff --cached --stat && echo && git diff --cached --`
-
-Follow Conventional Commits: type(scope): description
-Types: feat, fix, chore, docs, refactor, test, style, perf
-Scope: the affected subsystem or file group (optional).'
+    # command runs, never by the installer.
+    local cmd
+    for cmd in review triage status commit-msg; do
+        bootstrap_command "$cmd"
+    done
 }
 
 bootstrap_command() {
-    local name="$1" content
-    content="$2"
+    local name="$1" src content
+    src="$SCRIPT_DIR/commands/${name}.md"
+    if [[ ! -r "$src" ]]; then
+        pfb error "Command source not found: $src" >&2
+        return 1
+    fi
     # Substitute the default-model sentinel with the resolved model, mirroring
     # bootstrap_agent; drop the line when no model was resolved.
     if [[ -n "$RESOLVED_MODEL" ]]; then
-        content="$(printf '%s\n' "$content" | sed "s#{{DEFAULT_MODEL}}#${RESOLVED_MODEL}#g")"
+        content="$(sed "s#{{DEFAULT_MODEL}}#${RESOLVED_MODEL}#g" "$src")"
     else
-        content="$(printf '%s\n' "$content" | sed '/{{DEFAULT_MODEL}}/d')"
+        content="$(sed '/{{DEFAULT_MODEL}}/d' "$src")"
     fi
     local file="$COMMANDS_DIR/${name}.md"
     mkdir -p "$COMMANDS_DIR"
@@ -589,7 +495,7 @@ write_config() {
         return 2
     fi
 
-    new="$(build_config "$existing" "$PROVIDER_MERGED_JSON" "$RESOLVED_MODEL")"
+    new="$(build_config "$existing" "$PROVIDER_JSON")"
     if [[ -f "$target" && "$(cat "$target")" == "$new" ]]; then
         pfb info "  $(basename "$target") already up to date"
         return 0
@@ -597,10 +503,10 @@ write_config() {
     backup_if_exists "$target"
     printf '%s\n' "$new" > "$target"
     if [[ -n "$RESOLVED_MODEL" ]]; then
-        pfb success "  Wrote $(basename "$target") ($RESOLVED_MODEL default via $DEFAULT_PROVIDER)"
-        pfb info "  Change the default with LMSTUDIO_ENDPOINT/LMSTUDIO_MODEL (LM Studio) or OPENCODE_LOCAL_MODEL (Ollama), or /models inside opencode"
+        pfb success "  Wrote $(basename "$target") (model: $RESOLVED_MODEL)"
+        pfb info "  Change the model with OPENCODE_LOCAL_MODEL, or /models inside opencode"
     else
-        pfb success "  Wrote $(basename "$target") (baseline)"
+        pfb success "  Wrote $(basename "$target") (baseline, no models)"
     fi
 }
 
@@ -627,9 +533,9 @@ main() {
     ln -sfn "$SOURCE" "$AGENTS_LINK"
     pfb success "  Linked AGENTS.md"
 
-    # -- resolve the default model (probes Ollama, and LM Studio when configured) --
+    # -- resolve the provider (probes the configured endpoint once) --
     # Done before the agents/commands so their {{DEFAULT_MODEL}} sentinel resolves.
-    resolve_default_model
+    resolve_provider
 
     # -- Phase 2: agents --
     bootstrap_agents

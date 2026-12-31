@@ -20,8 +20,8 @@
 # server run inside it, and the copy ships without the repo's .env.local.
 #
 # Author: Alister Lewis-Bowen <alister@lewis-bowen.org>
-# Version: 1.0.0
-# Date: 2026-11-19
+# Version: 2.0.0
+# Date: 2026-12-31
 # Usage: ./opencode/test_install.sh
 #
 # Exit codes:
@@ -124,8 +124,14 @@ CONFIG="$T/home/.config/opencode/opencode.json"
 PASS=0
 FAIL=0
 
+# The provider id is configurable (OPENCODE_PROVIDER_ID), so the tests pin it here
+# and assert against .providers.$PROVIDER_ID. A plain alphanumeric id keeps the jq
+# paths simple.
+PROVIDER_ID="testprov"
+
 run_install() {
     env -i HOME="$T/home" PATH="$PATH" TERM="${TERM:-dumb}" \
+        OPENCODE_PROVIDER_ID="$PROVIDER_ID" \
         LOCAL_ENDPOINT="http://127.0.0.1:$PORT/v1" \
         "$@" \
         bash "$T/repo/opencode/install.sh" > "$T/run.log" 2>&1
@@ -156,7 +162,7 @@ check() {
 }
 
 hand_edit() {
-    jq '.providers.ollama.models.m1.limit.context = 262144' "$CONFIG" > "$CONFIG.tmp"
+    jq ".providers.$PROVIDER_ID.models.m1.limit.context = 262144" "$CONFIG" > "$CONFIG.tmp"
     mv "$CONFIG.tmp" "$CONFIG"
 }
 
@@ -166,30 +172,30 @@ file_hash() {
 
 echo "1: a fresh install writes the defaults"
 run_install || die "first install failed"
-check "m1 context is the default" '.providers.ollama.models.m1.limit.context' 131072
-check "m1 output is the default" '.providers.ollama.models.m1.limit.output' 32768
+check "m1 context is the default" ".providers.$PROVIDER_ID.models.m1.limit.context" 131072
+check "m1 output is the default" ".providers.$PROVIDER_ID.models.m1.limit.output" 32768
 
 echo "2: a hand-edited limit.context survives a rerun"
 hand_edit
 run_install || die "rerun failed"
-check "m1 context kept" '.providers.ollama.models.m1.limit.context' 262144
+check "m1 context kept" ".providers.$PROVIDER_ID.models.m1.limit.context" 262144
 
 echo "3: an explicit OPENCODE_CONTEXT_LIMIT beats the hand edit"
 hand_edit
 run_install OPENCODE_CONTEXT_LIMIT=8192 || die "rerun with env failed"
-check "m1 context is the env value" '.providers.ollama.models.m1.limit.context' 8192
+check "m1 context is the env value" ".providers.$PROVIDER_ID.models.m1.limit.context" 8192
 hand_edit
 
 echo "4: a new model gets the default, the old one keeps its edit"
 printf 'm1\nm2\n' > "$T/models.txt"
 run_install || die "rerun with new model failed"
-check "m2 context is the default" '.providers.ollama.models.m2.limit.context' 131072
-check "m1 context kept" '.providers.ollama.models.m1.limit.context' 262144
+check "m2 context is the default" ".providers.$PROVIDER_ID.models.m2.limit.context" 131072
+check "m1 context kept" ".providers.$PROVIDER_ID.models.m1.limit.context" 262144
 
 echo "5: the architecture cap bounds a preserved value"
 printf 'm1=32768\n' > "$T/caps.txt"
 run_install || die "rerun with arch cap failed"
-check "m1 context capped to the arch value" '.providers.ollama.models.m1.limit.context' 32768
+check "m1 context capped to the arch value" ".providers.$PROVIDER_ID.models.m1.limit.context" 32768
 : > "$T/caps.txt"
 hand_edit
 
@@ -197,8 +203,8 @@ echo "6: a .env.local OPENCODE_CONTEXT_LIMIT overrides the built-in default"
 rm -rf "$T/home/.config"
 printf 'OPENCODE_CONTEXT_LIMIT=8192\n' > "$T/repo/.env.local"
 run_install || die "rerun with .env.local failed"
-check "m1 context is the .env.local value" '.providers.ollama.models.m1.limit.context' 8192
-check "m2 context is the .env.local value" '.providers.ollama.models.m2.limit.context' 8192
+check "m1 context is the .env.local value" ".providers.$PROVIDER_ID.models.m1.limit.context" 8192
+check "m2 context is the .env.local value" ".providers.$PROVIDER_ID.models.m2.limit.context" 8192
 rm -f "$T/repo/.env.local"
 
 echo "7: an unchanged rerun rewrites nothing"

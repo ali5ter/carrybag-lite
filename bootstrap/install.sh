@@ -39,8 +39,9 @@
 
 source_env() {
     # Source machine-specific overrides from .env.local (gitignored).
-    # Sets OLLAMA_SERVER_DEFAULT, OPENCODE_MODEL_DEFAULT,
-    # HINDSIGHT_MCP_URL_DEFAULT, STARSHIP_HOSTNAME_ALIASES.
+    # Sets OLLAMA_SERVER_DEFAULT, HINDSIGHT_MCP_URL_DEFAULT,
+    # STARSHIP_HOSTNAME_ALIASES, and the OPENCODE_* provider variables
+    # (OPENCODE_PROVIDER_ID, OPENCODE_ENDPOINT, OPENCODE_MODELS, ...).
     local _env_file="${BASH_SOURCE[0]%/*}/.env.local"
     if [[ -r "$_env_file" ]]; then
         # shellcheck source=/dev/null
@@ -442,11 +443,6 @@ configure_firewall() {
 # Override by setting OLLAMA_SERVER_DEFAULT in .env.local (see .env.template).
 # shellcheck disable=SC2034
 OLLAMA_SERVER_DEFAULT="${OLLAMA_SERVER_DEFAULT:-192.168.1.63:11434}"
-# Preferred OpenCode default model on that server; the installer falls back to
-# whatever the endpoint serves when this one is absent.
-# Override by setting OPENCODE_MODEL_DEFAULT in .env.local (see .env.template).
-# shellcheck disable=SC2034
-OPENCODE_MODEL_DEFAULT="${OPENCODE_MODEL_DEFAULT:-qwen3.6:35b-a3b-coding}"
 
 install_ollama_host() {
     # Point the ollama CLI at the shared server by writing ~/.config/ollama_host, which
@@ -875,26 +871,20 @@ config_antigravity() {
 
 config_opencode() {
     # Configure OpenCode by symlinking CLAUDE.md as AGENTS.md into ~/.config/opencode/,
-    # linking plugin skills and merging a baseline into ~/.config/opencode/opencode.json
-    # (plus a local Ollama lane, and an optional LM Studio lane when configured). The
-    # installer resolves the Ollama endpoint itself from LOCAL_ENDPOINT, OLLAMA_HOST or
-    # ~/.config/ollama_host, so nothing is defaulted here that would shadow the
-    # shared-server setup. LMSTUDIO_ENDPOINT/LMSTUDIO_MODEL are forwarded when set (empty
-    # by default); the installer makes LM Studio the default model only when it serves a
-    # model, so machines without it keep the Ollama default.
-    # OPENCODE_CONTEXT_LIMIT/OPENCODE_OUTPUT_LIMIT are forwarded when set
-    # (empty = the installer's built-in default).
+    # linking plugin skills and merging a single provider — described entirely by
+    # environment variables — into ~/.config/opencode/opencode.json. There is no
+    # hardcoded provider: the id, label, endpoint, API key, model list and plugin list
+    # all come from the environment (.env.local or the caller's shell), so a fresh run
+    # reproduces whatever the machine describes. The installer resolves the endpoint
+    # itself from OPENCODE_ENDPOINT, LOCAL_ENDPOINT, OLLAMA_HOST or ~/.config/ollama_host,
+    # then localhost:11434, so nothing is defaulted here that would shadow the
+    # shared-server setup.
     # @param None
     # @return 0 on success, 1 on failure
     # @example config_opencode
     local repo_dir
     repo_dir="$(src_dir)/carrybag-lite"
     if [[ -d "$repo_dir/opencode" ]]; then
-        OPENCODE_LOCAL_MODEL="${OPENCODE_LOCAL_MODEL:-$OPENCODE_MODEL_DEFAULT}" \
-        LMSTUDIO_ENDPOINT="${LMSTUDIO_ENDPOINT:-}" \
-        LMSTUDIO_MODEL="${LMSTUDIO_MODEL:-}" \
-        OPENCODE_CONTEXT_LIMIT="${OPENCODE_CONTEXT_LIMIT:-}" \
-        OPENCODE_OUTPUT_LIMIT="${OPENCODE_OUTPUT_LIMIT:-}" \
         "$repo_dir/opencode/install.sh"
     else
         pfb warn "OpenCode configuration directory not found at $repo_dir/opencode"

@@ -1,7 +1,7 @@
 ---
-description: Architecture advisor for design decisions and code organization. Uses qwen3.8-27b-splash for heavy thinking.
+description: Architecture advisor for design decisions and code organization. Uses the default local model for heavy thinking.
 mode: subagent
-model: lmstudio/qwen3.8-27b-splash
+model: {{DEFAULT_MODEL}}
 steps: 16
 ---
 

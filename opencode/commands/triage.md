@@ -1,6 +1,6 @@
 ---
 description: Triage a GitHub issue — label, assign, find duplicates, suggest next action.
-model: lmstudio/qwen3.8-27b-splash
+model: {{DEFAULT_MODEL}}
 agent: plan
 ---
 
